@@ -1,0 +1,5 @@
+{$FLYTE_DOMAIN::80} {
+	reverse_proxy flyte:3000 {
+		flush_interval -1
+	}
+}

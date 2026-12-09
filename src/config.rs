@@ -8,9 +8,11 @@ use std::path::PathBuf;
 pub fn get_data_dir() -> PathBuf {
     if let Ok(dir) = env::var("DATA_DIR") {
         PathBuf::from(dir)
-    } else if let Some(base_data) = tauri::api::path::data_dir() {
-        base_data.join("com.flyte.app")
     } else {
+        #[cfg(feature = "desktop")]
+        if let Some(base_data) = tauri::api::path::data_dir() {
+            return base_data.join("com.flyte.app");
+        }
         PathBuf::from("data")
     }
 }
@@ -20,14 +22,43 @@ pub fn get_cache_dir() -> PathBuf {
     get_data_dir().join("cache")
 }
 
+/// Validates and normalizes a phone number so it cannot be used for path traversal.
+/// Preserves existing `+<digits>` filenames while stripping whitespace/dashes/parentheses.
+pub fn normalize_phone(phone: &str) -> Result<String, String> {
+    let cleaned: String = phone
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '(' && *c != ')')
+        .collect();
+
+    if cleaned.is_empty() {
+        return Err("Phone number is required".to_string());
+    }
+
+    let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    if digits.len() < 5 || digits.len() > 20 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Invalid phone number format".to_string());
+    }
+
+    Ok(cleaned)
+}
+
 /// Returns the SQLite database file path for a given phone number.
 pub fn get_db_path(phone: &str) -> PathBuf {
-    get_data_dir().join(format!("db_{}.sqlite", phone))
+    let safe_phone = normalize_phone(phone).unwrap_or_else(|_| "invalid".to_string());
+    get_data_dir().join(format!("db_{}.sqlite", safe_phone))
 }
 
 /// Returns the Telegram MTProto session file path for a given phone number.
 pub fn get_session_path(phone: &str) -> PathBuf {
-    get_data_dir().join(format!("session_{}.session", phone))
+    let safe_phone = normalize_phone(phone).unwrap_or_else(|_| "invalid".to_string());
+    get_data_dir().join(format!("session_{}.session", safe_phone))
+}
+
+/// Returns a temporary staging session path for an in-progress OTP/2FA login.
+pub fn get_pending_session_path(phone: &str, attempt_id: &str) -> PathBuf {
+    let safe_phone = normalize_phone(phone).unwrap_or_else(|_| "invalid".to_string());
+    get_data_dir().join(format!("pending_{}_{}.session", safe_phone, attempt_id))
 }
 
 /// Returns the path to the JSON file storing active session tokens.
@@ -53,6 +84,41 @@ pub fn init_directories() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Maps common file extensions to MIME types for streaming preview & downloads.
+pub fn mime_type_for_name(name: &str) -> &'static str {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "csv" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "js" | "jsx" | "ts" | "tsx" | "rs" | "py" | "css" | "html" | "xml" | "yaml" | "yml" | "toml" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +133,13 @@ mod tests {
 
         let cache = get_cache_path("some-uuid");
         assert!(cache.to_string_lossy().ends_with("some-uuid"));
+    }
+
+    #[test]
+    fn test_normalize_phone() {
+        assert_eq!(normalize_phone(" +91 979-859-5716 ").unwrap(), "+919798595716");
+        assert!(normalize_phone("../etc/passwd").is_err());
+        assert!(normalize_phone("").is_err());
+        assert!(normalize_phone("123").is_err());
     }
 }

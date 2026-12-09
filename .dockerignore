@@ -1,11 +1,13 @@
 target/
 data/
+dist-apk/
 .mycloud_cache/
 .git/
 .env
 frontend/node_modules/
 frontend/dist/
+frontend/android/
+frontend/ios/
 *.sqlite*
 *.session*
 .DS_Store
-

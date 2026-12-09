@@ -20,6 +20,40 @@ pub struct Node{
     pub version: u64,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
+    #[serde(default)]
+    pub trashed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FolderEntry {
+    pub id: NodeId,
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotStorageObject {
+    pub node_id: NodeId,
+    pub provider: String,
+    pub remote_id: String,
+    pub size: u64,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotTombstone {
+    pub node_id: NodeId,
+    pub deleted_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MetadataSnapshot {
+    pub format_version: u32,
+    pub updated_at: DateTime<Utc>,
+    pub nodes: Vec<Node>,
+    pub storage_objects: Vec<SnapshotStorageObject>,
+    #[serde(default)]
+    pub tombstones: Vec<SnapshotTombstone>,
 }
 
 #[allow(dead_code)]

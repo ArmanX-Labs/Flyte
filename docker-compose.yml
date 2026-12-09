@@ -2,24 +2,38 @@ services:
   flyte:
     build: .
     container_name: flyte
-    ports:
-      - "${PORT:-3000}:3000"
+    expose:
+      - "3000"
     environment:
       - SERVER_ONLY=1
       - PORT=3000
       - DATA_DIR=/app/data
       - FRONTEND_DIST=/app/frontend/dist
-      - TELEGRAM_API_ID=${TELEGRAM_API_ID}
-      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
+      - TELEGRAM_API_ID=${TELEGRAM_API_ID:-}
+      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH:-}
     volumes:
       # Mounts the local data directory so all SQLite databases, Telegram sessions,
       # and caches are preserved and stay accessible on the host machine.
       - ./data:/app/data
-      # Alternatively, for isolated cloud hosting, you can switch to a named volume:
-      # - flyte_data:/app/data
     restart: unless-stopped
 
-# Uncomment if using a named volume instead of a bind mount:
-# volumes:
-#   flyte_data:
-#     name: flyte_data
+  caddy:
+    image: caddy:2-alpine
+    container_name: flyte-caddy
+    depends_on:
+      - flyte
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - FLYTE_DOMAIN=${FLYTE_DOMAIN:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

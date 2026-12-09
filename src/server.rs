@@ -1,7 +1,9 @@
 use axum::{
     routing::{get, post},
     Router,
-    extract::{State, Query, Multipart},
+    extract::{DefaultBodyLimit, State, Query, Multipart, Request},
+    http::{header, HeaderValue, StatusCode},
+    response::IntoResponse,
     Json,
 };
 use tower_http::cors::CorsLayer;
@@ -9,7 +11,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use crate::AppState;
-use crate::vfs::node::Node;
+use crate::vfs::node::{FolderEntry, Node};
 
 #[derive(Serialize)]
 pub struct AuthStatus {
@@ -44,24 +46,76 @@ pub struct DeleteQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameRequest {
+    path: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRequest {
+    source_path: String,
+    dest_parent_path: String,
+}
+
+#[derive(Deserialize)]
+pub struct IdRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentDeleteRequest {
+    id: String,
+    #[serde(default = "default_true")]
+    delete_remote: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyTrashRequest {
+    #[serde(default = "default_true")]
+    delete_remote: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 pub struct DownloadQuery {
     id: String,
     name: String,
+    #[serde(default)]
+    inline: Option<bool>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
-pub async fn start_server(app_state: Arc<AppState>) {
+pub async fn start_server(app_state: Arc<AppState>) -> Result<(), String> {
     let frontend_dist = crate::config::get_frontend_dist_dir();
     let index_file = format!("{}/index.html", frontend_dist);
     let app = Router::new()
+        .route("/api/health", get(api_health))
         .route("/api/list", get(api_list))
+        .route("/api/folders", get(api_list_folders))
         .route("/api/create_folder", post(api_create_folder))
+        .route("/api/rename", post(api_rename))
+        .route("/api/move", post(api_move))
         .route("/api/delete", post(api_delete))
-        .route("/api/upload", post(api_upload))
+        .route("/api/trash", get(api_list_trash))
+        .route("/api/trash/restore", post(api_restore))
+        .route("/api/trash/delete", post(api_delete_permanently))
+        .route("/api/trash/empty", post(api_empty_trash))
+        .route("/api/sync", post(api_sync))
+        .route("/api/upload", post(api_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/download", get(api_download))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/send_code", post(api_auth_send_code))
         .route("/api/auth/sign_in", post(api_auth_sign_in))
         .route("/api/auth/check_password", post(api_auth_check_password))
+        .route("/api/auth/logout", post(api_auth_logout))
         // Serve the frontend build
         .fallback_service(
             ServeDir::new(&frontend_dist)
@@ -73,8 +127,17 @@ pub async fn start_server(app_state: Arc<AppState>) {
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let addr = format!("0.0.0.0:{}", port);
     println!("Starting Web App server on http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("Failed to bind {}: {}", addr, e))?;
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| format!("Server error: {}", e))?;
+    Ok(())
+}
+
+async fn api_health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
 }
 
 async fn api_list(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Query(query): Query<PathQuery>) -> Result<Json<Vec<Node>>, (axum::http::StatusCode, String)> {
@@ -88,105 +151,285 @@ async fn api_list(State(state): State<Arc<AppState>>, headers: axum::http::Heade
 async fn api_create_folder(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(query): Json<PathQuery>) -> Result<(), (axum::http::StatusCode, String)> {
     let token = extract_token(&headers)?;
     let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
-    
-    let mut fs = session.fs.lock().unwrap();
-    fs.mkdir(&query.path).map(|_| ()).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.mkdir(&query.path).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
 }
 
 async fn api_delete(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(query): Json<DeleteQuery>) -> Result<(), (axum::http::StatusCode, String)> {
     let token = extract_token(&headers)?;
     let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
-    
-    let mut fs = session.fs.lock().unwrap();
-    fs.delete(&query.path).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.delete(&query.path).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_list_folders(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Result<Json<Vec<FolderEntry>>, (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let fs = session.fs.lock().unwrap();
+    fs.list_all_folders().map(Json).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn api_rename(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(req): Json<RenameRequest>) -> Result<(), (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.rename(&req.path, &req.new_name).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_move(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(req): Json<MoveRequest>) -> Result<(), (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.move_node(&req.source_path, &req.dest_parent_path).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_list_trash(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Result<Json<Vec<Node>>, (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let fs = session.fs.lock().unwrap();
+    fs.list_trash().map(Json).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn api_restore(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(req): Json<IdRequest>) -> Result<(), (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+    let node_id = uuid::Uuid::parse_str(&req.id).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.restore(&node_id).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_delete_permanently(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(req): Json<PermanentDeleteRequest>) -> Result<(), (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+    let node_id = uuid::Uuid::parse_str(&req.id).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let remote_ids = {
+        let fs = session.fs.lock().unwrap();
+        let (_, remotes) = fs.db().collect_subtree_nodes_and_remote_ids(&node_id)
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        remotes
+    };
+
+    if req.delete_remote && !remote_ids.is_empty() {
+        session.sync_engine.delete_remote_files(&remote_ids).await
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.prepare_permanent_delete(&node_id)
+            .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_empty_trash(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Json(req): Json<EmptyTrashRequest>) -> Result<(), (axum::http::StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let remote_ids = {
+        let fs = session.fs.lock().unwrap();
+        let trashed = fs.list_trash().map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut all_remotes = Vec::new();
+        for node in trashed {
+            let (_, mut remotes) = fs.db().collect_subtree_nodes_and_remote_ids(&node.id)
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            all_remotes.append(&mut remotes);
+        }
+        all_remotes
+    };
+
+    if req.delete_remote && !remote_ids.is_empty() {
+        session.sync_engine.delete_remote_files(&remote_ids).await
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+
+    {
+        let mut fs = session.fs.lock().unwrap();
+        fs.prepare_empty_trash()
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    crate::session::spawn_background_sync(session);
+    Ok(())
+}
+
+async fn api_sync(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Result<Json<crate::sync::engine::SyncReport>, (StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await.ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    session.sync_engine.sync_metadata(&session.fs)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 async fn api_upload(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, mut multipart: Multipart) -> Result<(), (axum::http::StatusCode, String)> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
     let token = extract_token(&headers)?;
     let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
     
     let mut parent_path = String::new();
     let mut file_name = String::new();
-    let mut file_data = Vec::new();
+    let mut temp_path: Option<std::path::PathBuf> = None;
+    let mut file_size: u64 = 0;
+    let mut file_hash = String::new();
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))? {
+    let cache_dir = crate::config::get_cache_dir();
+    tokio::fs::create_dir_all(&cache_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "parentPath" {
-            parent_path = field.text().await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+            parent_path = field.text().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         } else if name == "file" {
-            file_name = field.file_name().unwrap_or("unknown").to_string();
-            file_data = field.bytes().await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?.to_vec();
+            let raw_name = field.file_name().unwrap_or("unknown");
+            file_name = std::path::Path::new(raw_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
+            let staging = cache_dir.join(format!("upload_{}", uuid::Uuid::new_v4()));
+            let mut file = tokio::fs::File::create(&staging)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+
+            while let Some(chunk) = field.chunk().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))? {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                hasher.update(&chunk);
+                total += chunk.len() as u64;
+            }
+            file.flush()
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            file_size = total;
+            file_hash = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>();
+            temp_path = Some(staging);
         }
     }
 
-    if file_data.is_empty() {
-        return Err((axum::http::StatusCode::BAD_REQUEST, "No file data".into()));
-    }
+    let staging_path = match temp_path {
+        Some(p) if !file_name.is_empty() && file_size > 0 => p,
+        Some(p) => {
+            let _ = tokio::fs::remove_file(p).await;
+            return Err((StatusCode::BAD_REQUEST, "No file data".into()));
+        }
+        None => return Err((StatusCode::BAD_REQUEST, "No file data".into())),
+    };
 
     let node = {
         let mut fs = session.fs.lock().unwrap();
-        let vfs_path = if parent_path == "/" {
+        let vfs_path = if parent_path == "/" || parent_path.is_empty() {
             format!("/{}", file_name)
         } else {
-            format!("{}/{}", parent_path, file_name)
+            format!("{}/{}", parent_path.trim_end_matches('/'), file_name)
         };
-        
-        let _ = fs.create_file(&vfs_path);
-        fs.write(&vfs_path, &file_data).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-        let id = fs.resolve_path(&vfs_path).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        fs.db().get_node(&id)
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .ok_or_else(|| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Node not found".to_string()))?
+        match fs.commit_uploaded_file(&vfs_path, &staging_path, file_size, &file_hash) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err((StatusCode::BAD_REQUEST, e));
+            }
+        }
     };
 
-    // Upload to Telegram
+    // Stream upload to Telegram
     let remote_id = session.sync_engine.process_upload(&node).await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Mark synced
     {
         let fs = session.fs.lock().unwrap();
         fs.db().mark_file_as_synced(&node.id, &remote_id, node.size, &node.hash)
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
+    crate::session::spawn_background_sync(session);
 
     Ok(())
 }
 
-async fn api_download(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, Query(query): Query<DownloadQuery>) -> Result<impl axum::response::IntoResponse, (axum::http::StatusCode, String)> {
-    let token = extract_token(&headers)?;
-    let session = state.sessions.get_session(&token).await.ok_or((axum::http::StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
-    
-    let cache_path = crate::config::get_cache_path(&query.id);
-    if !cache_path.exists() {
-        let node_uuid = uuid::Uuid::parse_str(&query.id).map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
-        
-        let remote_id = {
-            let fs = session.fs.lock().unwrap();
-            fs.db().get_remote_id(&node_uuid)
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                .ok_or_else(|| (axum::http::StatusCode::NOT_FOUND, "File not synced".to_string()))?
-        };
-        
-        let cache_path_str = cache_path.to_string_lossy().to_string();
-        session.sync_engine.download_to_file(&remote_id, &cache_path_str).await.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    }
-    
-    let data = tokio::fs::read(&cache_path).await.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    
-    use axum::http::header;
-    let headers = [
-        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", query.name)),
-        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-    ];
-    
-    Ok((headers, data))
-}
+async fn api_download(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<DownloadQuery>,
+    req: Request,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let token = extract_token(&headers)
+        .or_else(|e| query.token.clone().filter(|t| !t.is_empty()).ok_or(e))?;
+    let session = state.sessions.get_session(&token).await.ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
 
-use crate::provider::telegram::TelegramProvider;
-use crate::vfs::filesystem::FileSystem;
-use crate::sync::engine::SyncEngine;
+    let cache_path = session.sync_engine.ensure_cached(&session.fs, &query.id).await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+
+    let safe_name = std::path::Path::new(&query.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .replace('"', "");
+
+    let mime_str = crate::config::mime_type_for_name(&safe_name);
+    let disposition = if query.inline.unwrap_or(false) {
+        format!("inline; filename=\"{}\"", safe_name)
+    } else {
+        format!("attachment; filename=\"{}\"", safe_name)
+    };
+
+    let mut res = ServeFile::new(&cache_path)
+        .try_call(req)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if res.status().is_success() {
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_str));
+        if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, disp_val);
+        }
+    }
+
+    Ok(res)
+}
 
 fn extract_token(headers: &axum::http::HeaderMap) -> Result<String, (axum::http::StatusCode, String)> {
     headers.get("Authorization")
@@ -205,91 +448,35 @@ async fn api_auth_status(State(state): State<Arc<AppState>>, headers: axum::http
 }
 
 async fn api_auth_send_code(State(state): State<Arc<AppState>>, Json(req): Json<AuthPhoneRequest>) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let mut provider = TelegramProvider::new(state.api_id, state.api_hash.clone());
-    let session_file = crate::config::get_session_path(&req.phone);
-    let session_file_str = session_file.to_string_lossy().to_string();
-    provider.init(&session_file_str).await.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.sessions
+        .start_login(&req.phone)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
 
-    if provider.is_authorized().await.unwrap_or(false) {
-        let db_file = crate::config::get_db_path(&req.phone);
-        let fs = FileSystem::new_with_db(&db_file).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let sync_engine = SyncEngine::new(provider);
-        
-        let user_session = Arc::new(crate::session::UserSession {
-            fs: std::sync::Mutex::new(fs),
-            sync_engine,
-        });
-        
-        let session_token = uuid::Uuid::new_v4().to_string();
-        state.sessions.add_session(req.phone.clone(), session_token.clone(), user_session).await;
-        
-        return Ok(Json(serde_json::json!({ "token": session_token })));
-    }
-
-    let token = provider.request_login_code(&req.phone).await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
-    
-    let auth_state = crate::session::AuthState {
-        login_token: Some(token),
-        password_token: None,
-        provider,
-        phone: req.phone.clone(),
-    };
-    
-    state.sessions.save_auth(req.phone, auth_state).await;
     Ok(Json(serde_json::json!({ "requires_code": true })))
 }
 
 async fn api_auth_sign_in(State(state): State<Arc<AppState>>, Json(req): Json<AuthCodeRequest>) -> Result<Json<Option<String>>, (axum::http::StatusCode, String)> {
-    let mut auth_state = state.sessions.get_auth(&req.phone).await.ok_or_else(|| (axum::http::StatusCode::BAD_REQUEST, "No login session".to_string()))?;
-    
-    let token = auth_state.login_token.take().ok_or_else(|| (axum::http::StatusCode::BAD_REQUEST, "No login session started".to_string()))?;
-    
-    match auth_state.provider.sign_in(&token, &req.code).await {
-        Ok(Some(password_token)) => {
-            auth_state.password_token = Some(password_token);
-            state.sessions.save_auth(req.phone.clone(), auth_state).await;
-            Ok(Json(None)) // Needs password
-        }
-        Ok(None) => {
-            // Successfully logged in!
-            
-            // Create UserSession
-            let db_file = crate::config::get_db_path(&req.phone);
-            let fs = FileSystem::new_with_db(&db_file).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            let sync_engine = SyncEngine::new(auth_state.provider);
-            
-            let user_session = Arc::new(crate::session::UserSession {
-                fs: std::sync::Mutex::new(fs),
-                sync_engine,
-            });
-            
-            let session_token = uuid::Uuid::new_v4().to_string();
-            state.sessions.add_session(req.phone.clone(), session_token.clone(), user_session).await;
-            
-            Ok(Json(Some(session_token)))
-        }
-        Err(e) => Err((axum::http::StatusCode::BAD_REQUEST, e)),
-    }
+    let token_or_none = state.sessions
+        .complete_sign_in(&req.phone, &req.code)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+
+    Ok(Json(token_or_none))
 }
 
 async fn api_auth_check_password(State(state): State<Arc<AppState>>, Json(req): Json<AuthPasswordRequest>) -> Result<Json<String>, (axum::http::StatusCode, String)> {
-    let mut auth_state = state.sessions.get_auth(&req.phone).await.ok_or_else(|| (axum::http::StatusCode::BAD_REQUEST, "No login session".to_string()))?;
-    let token = auth_state.password_token.take().ok_or_else(|| (axum::http::StatusCode::BAD_REQUEST, "No password session started".to_string()))?;
-    
-    auth_state.provider.check_password(token, &req.password).await.map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
-            
-    // Create UserSession
-    let db_file = crate::config::get_db_path(&req.phone);
-    let fs = FileSystem::new_with_db(&db_file).map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let sync_engine = SyncEngine::new(auth_state.provider);
-    
-    let user_session = Arc::new(crate::session::UserSession {
-        fs: std::sync::Mutex::new(fs),
-        sync_engine,
-    });
-    
-    let session_token = uuid::Uuid::new_v4().to_string();
-    state.sessions.add_session(req.phone.clone(), session_token.clone(), user_session).await;
-    
+    let session_token = state.sessions
+        .complete_password(&req.phone, &req.password)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+
     Ok(Json(session_token))
+}
+
+async fn api_auth_logout(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Result<(), (axum::http::StatusCode, String)> {
+    if let Ok(token) = extract_token(&headers) {
+        state.sessions.remove_session(&token).await;
+    }
+    Ok(())
 }
