@@ -1,3 +1,5 @@
+export const DEFAULT_CLOUD_SERVER_URL = 'https://space.armanx.online';
+
 export const isTauri = () => {
   if (typeof window === 'undefined') return false;
   return Boolean(
@@ -28,6 +30,10 @@ export const getServerUrl = () => {
 
   if (isTauri()) {
     return 'http://127.0.0.1:3000';
+  }
+
+  if (isCapacitor()) {
+    return DEFAULT_CLOUD_SERVER_URL;
   }
 
   return '';
@@ -292,7 +298,8 @@ export async function getPreviewSource(id, name) {
     return { kind, url, size: info.size, mimeType: info.mimeType };
   }
 
-  const inlineUrl = `${getServerUrl()}/api/download?id=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}&inline=1&token=${encodeURIComponent(token)}`;
+  const safeUrlName = encodeURIComponent((name || 'file').split(/[\\/]/).pop() || 'file');
+  const inlineUrl = `${getServerUrl()}/api/file/${encodeURIComponent(id)}/${safeUrlName}?inline=true&token=${encodeURIComponent(token)}`;
   if (kind === 'text') {
     const res = await fetch(inlineUrl);
     if (!res.ok) {
@@ -316,12 +323,13 @@ export async function downloadFile(id, name) {
     return true;
   }
 
-  const downloadUrl = `${getServerUrl()}/api/download?id=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}&token=${encodeURIComponent(token)}`;
+  const safeFileName = (name || 'file').split(/[\\/]/).pop() || 'file';
+  const downloadUrl = `${getServerUrl()}/api/file/${encodeURIComponent(id)}/${encodeURIComponent(safeFileName)}?token=${encodeURIComponent(token)}`;
 
   if (window.Capacitor?.isNativePlatform?.()) {
     const { Filesystem, Directory } = await import('@capacitor/filesystem');
     const { Share } = await import('@capacitor/share');
-    const safeFile = name.replace(/[/\\]/g, '_');
+    const safeFile = safeFileName.replace(/[/\\]/g, '_');
     const result = await Filesystem.downloadFile({
       url: downloadUrl,
       path: safeFile,
@@ -335,9 +343,18 @@ export async function downloadFile(id, name) {
     return true;
   }
 
+  const isIOSBrowser =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIOSBrowser) {
+    // iOS Safari / PWA handles Content-Disposition attachment reliably via direct navigation
+    window.location.assign(downloadUrl);
+    return true;
+  }
+
   const a = document.createElement('a');
   a.href = downloadUrl;
-  a.download = name;
+  a.download = safeFileName;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

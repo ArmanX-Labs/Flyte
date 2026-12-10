@@ -45,6 +45,7 @@ import {
   logout,
 } from './api';
 import Login from './Login';
+import PdfPreview from './PdfPreview';
 import './App.css';
 
 const EASE_OUT_EXPO = [0.16, 1, 0.3, 1];
@@ -1246,7 +1247,11 @@ export default function App() {
                         <audio src={previewState.data.url} controls className="preview-audio" />
                       )}
                       {previewState.data.kind === 'pdf' && (
-                        <iframe src={previewState.data.url} title={previewFile.name} className="preview-pdf" />
+                        <PdfPreview
+                          url={previewState.data.url}
+                          fileName={previewFile.name}
+                          onDownload={handleDownloadPreview}
+                        />
                       )}
                       {previewState.data.kind === 'text' && (
                         <pre className="preview-text">{previewState.data.text}</pre>

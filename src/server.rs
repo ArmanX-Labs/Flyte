@@ -2,7 +2,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State, Query, Multipart, Request},
+    extract::{DefaultBodyLimit, Path as AxumPath, State, Query, Multipart, Request},
     http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
@@ -89,9 +89,24 @@ pub struct DownloadQuery {
     id: String,
     name: String,
     #[serde(default)]
-    inline: Option<bool>,
+    inline: Option<String>,
     #[serde(default)]
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FilePathQuery {
+    #[serde(default)]
+    inline: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn is_truthy_param(val: &Option<String>) -> bool {
+    matches!(
+        val.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
 }
 
 #[derive(Deserialize)]
@@ -152,6 +167,7 @@ pub async fn start_server(app_state: Arc<AppState>) -> Result<(), String> {
         .route("/api/upload/status", get(api_upload_status))
         .route("/api/upload/abort", delete(api_upload_abort))
         .route("/api/download", get(api_download))
+        .route("/api/file/{id}/{name}", get(api_download_by_path))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/send_code", post(api_auth_send_code))
         .route("/api/auth/sign_in", post(api_auth_sign_in))
@@ -670,25 +686,57 @@ async fn api_download(
     Query(query): Query<DownloadQuery>,
     req: Request,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let token = extract_token(&headers)
-        .or_else(|e| query.token.clone().filter(|t| !t.is_empty()).ok_or(e))?;
-    let session = state.sessions.get_session(&token).await.ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+    let inline = is_truthy_param(&query.inline);
+    serve_file_response(state, headers, &query.id, &query.name, inline, query.token, req).await
+}
 
-    let cache_path = session.sync_engine.ensure_cached(&session.fs, &query.id).await
+async fn api_download_by_path(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+    Query(query): Query<FilePathQuery>,
+    req: Request,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let inline = is_truthy_param(&query.inline);
+    serve_file_response(state, headers, &id, &name, inline, query.token, req).await
+}
+
+async fn serve_file_response(
+    state: Arc<AppState>,
+    headers: axum::http::HeaderMap,
+    id: &str,
+    name: &str,
+    inline: bool,
+    token_param: Option<String>,
+    req: Request,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let token = extract_token(&headers)
+        .or_else(|e| token_param.filter(|t| !t.is_empty()).ok_or(e))?;
+    let session = state
+        .sessions
+        .get_session(&token)
+        .await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let cache_path = session
+        .sync_engine
+        .ensure_cached(&session.fs, id)
+        .await
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
 
-    let safe_name = std::path::Path::new(&query.name)
+    let safe_name = std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .replace('"', "");
 
     let mime_str = crate::config::mime_type_for_name(&safe_name);
-    let disposition = if query.inline.unwrap_or(false) {
-        format!("inline; filename=\"{}\"", safe_name)
-    } else {
-        format!("attachment; filename=\"{}\"", safe_name)
-    };
+    let disp_kind = if inline { "inline" } else { "attachment" };
+    let encoded_name = crate::config::encode_rfc5987(&safe_name);
+    let disposition = format!(
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        disp_kind, safe_name, encoded_name
+    );
 
     let mut res = ServeFile::new(&cache_path)
         .try_call(req)
@@ -697,6 +745,10 @@ async fn api_download(
 
     if res.status().is_success() {
         res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_str));
+        res.headers_mut().insert(
+            header::HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
         if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
             res.headers_mut().insert(header::CONTENT_DISPOSITION, disp_val);
         }
@@ -753,4 +805,19 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>, headers: axum::http
         state.sessions.remove_session(&token).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_truthy_param;
+
+    #[test]
+    fn test_is_truthy_param() {
+        assert!(is_truthy_param(&Some("1".to_string())));
+        assert!(is_truthy_param(&Some("true".to_string())));
+        assert!(is_truthy_param(&Some(" TRUE ".to_string())));
+        assert!(!is_truthy_param(&Some("0".to_string())));
+        assert!(!is_truthy_param(&Some("false".to_string())));
+        assert!(!is_truthy_param(&None));
+    }
 }

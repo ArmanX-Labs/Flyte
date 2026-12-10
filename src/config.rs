@@ -135,7 +135,22 @@ pub fn mime_type_for_name(name: &str) -> &'static str {
         "wav" => "audio/wav",
         "ogg" => "audio/ogg",
         "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "avi" => "video/x-msvideo",
         "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "apk" => "application/vnd.android.package-archive",
+        "rtf" => "application/rtf",
         "txt" | "log" | "csv" => "text/plain; charset=utf-8",
         "md" => "text/markdown; charset=utf-8",
         "json" => "application/json; charset=utf-8",
@@ -144,6 +159,21 @@ pub fn mime_type_for_name(name: &str) -> &'static str {
         }
         _ => "application/octet-stream",
     }
+}
+
+/// Percent-encodes a filename according to RFC 5987 (`filename*=UTF-8''...`).
+pub fn encode_rfc5987(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let is_attr_char = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+        if is_attr_char {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

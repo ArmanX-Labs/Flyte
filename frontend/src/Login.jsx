@@ -27,9 +27,11 @@ const Login = ({ onLoginSuccess }) => {
   const handleSaveServer = () => {
     if (!customServer.trim()) {
       setServerUrl('');
+      setCustomServer(getServerUrl());
       setServerSavedMsg('Reset to default');
     } else {
       setServerUrl(customServer);
+      setCustomServer(getServerUrl());
       setServerSavedMsg('Server URL saved!');
     }
     setTimeout(() => setServerSavedMsg(''), 2500);
@@ -233,7 +235,7 @@ const Login = ({ onLoginSuccess }) => {
               >
                 <div className="server-config-hint">
                   {isMobile
-                    ? 'Enter your Space server URL (e.g. https://your-server.com):'
+                    ? 'Space Server URL (default: https://space.armanx.online):'
                     : isTauri()
                       ? 'Desktop runs locally and syncs automatically via Telegram.'
                       : 'Server URL (defaults to current host):'}
@@ -241,7 +243,7 @@ const Login = ({ onLoginSuccess }) => {
                 <div className="server-config-row">
                   <input
                     type="text"
-                    placeholder={isTauri() ? 'http://127.0.0.1:3000' : 'https://your-space-server.com'}
+                    placeholder={isTauri() ? 'http://127.0.0.1:3000' : 'https://space.armanx.online'}
                     value={customServer}
                     onChange={e => setCustomServer(e.target.value)}
                   />
