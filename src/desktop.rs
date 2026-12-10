@@ -260,6 +260,7 @@ async fn upload_physical_file(token: String, source_path: String, file_name: Str
             .mark_file_as_synced(&node.id, &remote_id, node.size, &node.hash)
             .map_err(|e| e.to_string())?;
     }
+    session.sync_engine.prune_cache(&session.fs, Some(&node.id.to_string()));
     session::spawn_background_sync(session);
 
     Ok(())

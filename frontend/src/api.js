@@ -353,10 +353,37 @@ export async function openFile(id, name) {
   return await downloadFile(id, name);
 }
 
-export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPath) {
+const CHUNKED_UPLOAD_THRESHOLD = 16 * 1024 * 1024;
+
+async function uploadChunkWithRetry(baseUrl, token, uploadId, offset, blobSlice) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: blobSlice,
+        }
+      );
+      await parseApiResponse(res);
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+    }
+  }
+}
+
+export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPath, onProgress) {
   if (isTauri()) {
     const token = getToken();
     const { invoke } = window.__TAURI__.tauri;
+    onProgress?.({ stage: 'syncing', percent: 100 });
     return await invoke('upload_physical_file', {
       token,
       sourcePath,
@@ -364,6 +391,81 @@ export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPa
       parentPath,
     });
   }
+
+  if (fileObj && fileObj.size > CHUNKED_UPLOAD_THRESHOLD) {
+    const token = getToken();
+    const baseUrl = getServerUrl();
+    let uploadId = null;
+    let completed = false;
+
+    try {
+      const initRes = await fetch(`${baseUrl}/api/upload/init`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          parentPath,
+          fileName,
+          totalSize: fileObj.size,
+        }),
+      });
+      const initData = await parseApiResponse(initRes);
+      uploadId = initData.uploadId;
+      const chunkSize = initData.chunkSize || CHUNKED_UPLOAD_THRESHOLD;
+
+      let offset = 0;
+      while (offset < fileObj.size) {
+        const end = Math.min(offset + chunkSize, fileObj.size);
+        const slice = fileObj.slice(offset, end);
+        await uploadChunkWithRetry(baseUrl, token, uploadId, offset, slice);
+        offset = end;
+        const percent = Math.min(99, Math.round((offset / fileObj.size) * 100));
+        onProgress?.({ stage: 'uploading', percent, loaded: offset, total: fileObj.size });
+      }
+
+      onProgress?.({ stage: 'syncing', percent: 100, loaded: fileObj.size, total: fileObj.size });
+      const completeRes = await fetch(`${baseUrl}/api/upload/complete`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ uploadId, parentPath, fileName }),
+      });
+      const completeData = await parseApiResponse(completeRes);
+      completed = true;
+
+      if (completeData?.jobId) {
+        while (true) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const statusRes = await fetch(
+            `${baseUrl}/api/upload/status?jobId=${encodeURIComponent(completeData.jobId)}`,
+            { headers: { 'Authorization': `Bearer ${token}` } }
+          );
+          const statusData = await parseApiResponse(statusRes);
+          if (statusData.stage === 'done') {
+            return;
+          }
+          if (statusData.stage === 'error') {
+            throw new Error(statusData.error || 'Failed to upload to Telegram');
+          }
+        }
+      }
+      return;
+    } catch (err) {
+      if (uploadId && !completed) {
+        fetch(`${baseUrl}/api/upload/abort?uploadId=${encodeURIComponent(uploadId)}`, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${token}` },
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  onProgress?.({ stage: 'uploading', percent: 50 });
   const formData = new FormData();
   formData.append('parentPath', parentPath);
   formData.append('file', fileObj, fileName);

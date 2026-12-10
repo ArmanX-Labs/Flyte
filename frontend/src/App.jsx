@@ -60,6 +60,7 @@ export default function App() {
   const [loadingList, setLoadingList] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [uploadStatusText, setUploadStatusText] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
   const [dragOver, setDragOver] = useState(false);
@@ -128,13 +129,30 @@ export default function App() {
   }, [activeView, currentPath, handleSessionError]);
 
   const doUpload = useCallback(async (sourcePath, fileObj, fileName) => {
+    const tempId = `temp-${fileName}-${Date.now()}`;
     setUploading(true);
+    setUploadStatusText('Uploading...');
     setFiles((prev) => [
       ...prev,
-      { name: fileName, size: 0, node_type: 'File', isUploading: true, id: `temp-${fileName}-${Date.now()}` },
+      {
+        name: fileName,
+        size: fileObj?.size || 0,
+        node_type: 'File',
+        isUploading: true,
+        uploadLabel: 'Uploading...',
+        id: tempId,
+      },
     ]);
     try {
-      await uploadPhysicalFile(sourcePath, fileObj, fileName, currentPath);
+      await uploadPhysicalFile(sourcePath, fileObj, fileName, currentPath, (prog) => {
+        const label = prog?.stage === 'syncing'
+          ? 'Saving to Telegram...'
+          : `Uploading ${prog?.percent ?? 0}%`;
+        setUploadStatusText(label);
+        setFiles((prev) =>
+          prev.map((item) => (item.id === tempId ? { ...item, uploadLabel: label } : item))
+        );
+      });
       showToast(`Uploaded "${fileName}"`);
       await refreshView();
     } catch (e) {
@@ -144,6 +162,7 @@ export default function App() {
       await refreshView();
     } finally {
       setUploading(false);
+      setUploadStatusText('');
     }
   }, [currentPath, handleSessionError, refreshView, showToast]);
 
@@ -811,7 +830,7 @@ export default function App() {
                 </button>
                 <button className="btn btn-primary" onClick={handleUploadClick} disabled={uploading}>
                   <Upload size={15} />
-                  <span>{uploading ? 'Uploading...' : 'Upload'}</span>
+                  <span>{uploading ? (uploadStatusText || 'Uploading...') : 'Upload'}</span>
                 </button>
               </>
             ) : (
@@ -881,7 +900,7 @@ export default function App() {
                     <div className="file-name" title={file.name}>{file.name}</div>
                     <div className="file-meta">
                       {file.isUploading
-                        ? 'Uploading...'
+                        ? (file.uploadLabel || 'Uploading...')
                         : activeView === 'trash'
                           ? `Deleted ${formatDate(file.trashed_at)}`
                           : (file.node_type === 'Directory' ? 'Folder' : formatBytes(file.size))}
@@ -930,7 +949,7 @@ export default function App() {
                   </span>
                   <span className="list-meta-cell">
                     {file.isUploading
-                      ? 'Uploading...'
+                      ? (file.uploadLabel || 'Uploading...')
                       : file.node_type === 'Directory'
                         ? '—'
                         : formatBytes(file.size)}

@@ -76,6 +76,28 @@ pub fn get_cache_path(node_id: &str) -> PathBuf {
     get_cache_dir().join(node_id)
 }
 
+/// Validates a UUID upload ID and returns its staging path inside the cache directory.
+pub fn get_upload_staging_path(upload_id: &str) -> Result<PathBuf, String> {
+    let parsed = uuid::Uuid::parse_str(upload_id)
+        .map_err(|_| "Invalid upload ID".to_string())?;
+    Ok(get_cache_dir().join(format!("upload_{}", parsed)))
+}
+
+/// Maximum local disk cache size in bytes before oldest synced cache files are evicted.
+/// Controlled by `CACHE_MAX_GB` (0 disables pruning; defaults to 18 GB headless / 50 GB desktop).
+pub fn get_cache_max_bytes() -> Option<u64> {
+    let default_gb: u64 = if env::var("SERVER_ONLY").is_ok() { 18 } else { 50 };
+    let gb = env::var("CACHE_MAX_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_gb);
+    if gb == 0 {
+        None
+    } else {
+        Some(gb.saturating_mul(1024 * 1024 * 1024))
+    }
+}
+
 /// Returns the path to the built frontend assets.
 /// Defaults to "frontend/dist", configurable via FRONTEND_DIST.
 pub fn get_frontend_dist_dir() -> String {

@@ -10,14 +10,23 @@ pub mod config;
 mod desktop;
 
 use dotenvy::dotenv;
+use serde::Serialize;
+use std::collections::HashMap;
 use std::env;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use session::SessionManager;
+
+#[derive(Clone, Serialize)]
+pub struct UploadJobStatus {
+    pub stage: String,
+    pub error: Option<String>,
+}
 
 pub struct AppState {
     pub sessions: SessionManager,
     pub api_id: i32,
     pub api_hash: String,
+    pub upload_jobs: Mutex<HashMap<String, UploadJobStatus>>,
 }
 
 fn main() {
@@ -51,6 +60,7 @@ fn main() {
         sessions: SessionManager::new(api_id, api_hash.clone()),
         api_id,
         api_hash,
+        upload_jobs: Mutex::new(HashMap::new()),
     });
 
     #[cfg(feature = "desktop")]

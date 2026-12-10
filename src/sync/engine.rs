@@ -1,5 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -77,6 +78,9 @@ impl SyncEngine {
     pub async fn ensure_cached(&self, fs_mutex: &Mutex<FileSystem>, id: &str) -> Result<PathBuf, String> {
         let cache_path = crate::config::get_cache_path(id);
         if cache_path.exists() {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&cache_path) {
+                let _ = f.set_modified(SystemTime::now());
+            }
             return Ok(cache_path);
         }
 
@@ -91,7 +95,19 @@ impl SyncEngine {
 
         let cache_path_str = cache_path.to_string_lossy().to_string();
         self.download_to_file(&remote_id, &cache_path_str).await?;
+        self.prune_cache(fs_mutex, Some(id));
         Ok(cache_path)
+    }
+
+    /// Removes stale `upload_*` staging files (>24h old) and evicts oldest synced cache files
+    /// until cache size fits under `get_cache_max_bytes()`. Unsynced files and `protected_id` are never evicted.
+    pub fn prune_cache(&self, fs_mutex: &Mutex<FileSystem>, protected_id: Option<&str>) {
+        let cache_dir = crate::config::get_cache_dir();
+        let max_bytes = crate::config::get_cache_max_bytes();
+        let fs = fs_mutex.lock().unwrap();
+        prune_cache_dir(&cache_dir, max_bytes, protected_id, |uuid| {
+            matches!(fs.db().get_remote_id(uuid), Ok(Some(_)))
+        });
     }
 
     pub async fn delete_remote_files(&self, remote_ids: &[String]) -> Result<(), String> {
@@ -144,5 +160,102 @@ impl SyncEngine {
             local_changed,
             node_count,
         })
+    }
+}
+
+fn prune_cache_dir<F>(cache_dir: &Path, max_bytes: Option<u64>, protected_id: Option<&str>, is_synced: F)
+where
+    F: Fn(&uuid::Uuid) -> bool,
+{
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+
+    let now = SystemTime::now();
+    let stale_staging_age = Duration::from_secs(24 * 60 * 60);
+    let mut total_bytes: u64 = 0;
+    let mut evictable: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().to_string();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+        if name.starts_with("upload_") {
+            if let Ok(age) = now.duration_since(mtime) {
+                if age > stale_staging_age {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            continue;
+        }
+
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+
+        if protected_id == Some(name.as_str()) {
+            continue;
+        }
+
+        if let Ok(node_uuid) = uuid::Uuid::parse_str(&name) {
+            if is_synced(&node_uuid) {
+                evictable.push((path, len, mtime));
+            }
+        }
+    }
+
+    let Some(cap) = max_bytes else {
+        return;
+    };
+    if total_bytes <= cap {
+        return;
+    }
+
+    evictable.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in evictable {
+        if total_bytes <= cap {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_cache_dir;
+
+    #[test]
+    fn test_prune_cache_evicts_oldest_synced_only() {
+        let temp_dir = std::env::temp_dir().join(format!("space_cache_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let synced_old = uuid::Uuid::new_v4();
+        let synced_protected = uuid::Uuid::new_v4();
+        let unsynced_id = uuid::Uuid::new_v4();
+
+        std::fs::write(temp_dir.join(synced_old.to_string()), vec![1u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(temp_dir.join(synced_protected.to_string()), vec![2u8; 60]).unwrap();
+        std::fs::write(temp_dir.join(unsynced_id.to_string()), vec![3u8; 60]).unwrap();
+
+        let protected_str = synced_protected.to_string();
+        prune_cache_dir(&temp_dir, Some(120), Some(&protected_str), |id| *id != unsynced_id);
+
+        assert!(!temp_dir.join(synced_old.to_string()).exists());
+        assert!(temp_dir.join(synced_protected.to_string()).exists());
+        assert!(temp_dir.join(unsynced_id.to_string()).exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

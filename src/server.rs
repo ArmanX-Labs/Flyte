@@ -1,6 +1,7 @@
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, State, Query, Multipart, Request},
     http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
@@ -93,6 +94,41 @@ pub struct DownloadQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadInitRequest {
+    parent_path: String,
+    file_name: String,
+    total_size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadChunkQuery {
+    upload_id: String,
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadCompleteRequest {
+    upload_id: String,
+    parent_path: String,
+    file_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadAbortQuery {
+    upload_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStatusQuery {
+    job_id: String,
+}
+
 pub async fn start_server(app_state: Arc<AppState>) -> Result<(), String> {
     let frontend_dist = crate::config::get_frontend_dist_dir();
     let index_file = format!("{}/index.html", frontend_dist);
@@ -110,6 +146,11 @@ pub async fn start_server(app_state: Arc<AppState>) -> Result<(), String> {
         .route("/api/trash/empty", post(api_empty_trash))
         .route("/api/sync", post(api_sync))
         .route("/api/upload", post(api_upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/upload/init", post(api_upload_init))
+        .route("/api/upload/chunk", post(api_upload_chunk).layer(DefaultBodyLimit::disable()))
+        .route("/api/upload/complete", post(api_upload_complete))
+        .route("/api/upload/status", get(api_upload_status))
+        .route("/api/upload/abort", delete(api_upload_abort))
         .route("/api/download", get(api_download))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/send_code", post(api_auth_send_code))
@@ -385,8 +426,241 @@ async fn api_upload(State(state): State<Arc<AppState>>, headers: axum::http::Hea
         fs.db().mark_file_as_synced(&node.id, &remote_id, node.size, &node.hash)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
+    session.sync_engine.prune_cache(&session.fs, Some(&node.id.to_string()));
     crate::session::spawn_background_sync(session);
 
+    Ok(())
+}
+
+async fn api_upload_init(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<UploadInitRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let _session = state.sessions.get_session(&token).await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let safe_name = std::path::Path::new(&req.file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if safe_name.is_empty() || req.total_size == 0 {
+        return Err((StatusCode::BAD_REQUEST, "Valid file name and non-zero size required".into()));
+    }
+    let _ = &req.parent_path;
+
+    let cache_dir = crate::config::get_cache_dir();
+    tokio::fs::create_dir_all(&cache_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let staging_path = crate::config::get_upload_staging_path(&upload_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::fs::File::create(&staging_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    const HTTP_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+    Ok(Json(serde_json::json!({
+        "uploadId": upload_id,
+        "chunkSize": HTTP_CHUNK_SIZE
+    })))
+}
+
+async fn api_upload_chunk(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<UploadChunkQuery>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let token = extract_token(&headers)?;
+    let _session = state.sessions.get_session(&token).await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let staging_path = crate::config::get_upload_staging_path(&query.upload_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if !staging_path.exists() {
+        return Err((StatusCode::NOT_FOUND, "Upload session not found".into()));
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&staging_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    file.seek(std::io::SeekFrom::Start(query.offset))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    file.write_all(&body)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    file.flush()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let received = query.offset.saturating_add(body.len() as u64);
+    Ok(Json(serde_json::json!({ "receivedBytes": received })))
+}
+
+async fn api_upload_complete(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<UploadCompleteRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let token = extract_token(&headers)?;
+    let session = state.sessions.get_session(&token).await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let staging_path = crate::config::get_upload_staging_path(&req.upload_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if !staging_path.exists() {
+        return Err((StatusCode::NOT_FOUND, "Upload session not found".into()));
+    }
+
+    let safe_name = std::path::Path::new(&req.file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    // Stream file in 64 KB blocks to compute SHA-256 without loading huge files into RAM
+    let hash_path = staging_path.clone();
+    let (file_size, file_hash) = async {
+        let mut f = tokio::fs::File::open(&hash_path).await.map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        let hex = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+        Ok::<(u64, String), String>((total, hex))
+    }
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if file_size == 0 {
+        let _ = tokio::fs::remove_file(&staging_path).await;
+        return Err((StatusCode::BAD_REQUEST, "Empty upload cannot be committed".into()));
+    }
+
+    let node = {
+        let mut fs = session.fs.lock().unwrap();
+        let vfs_path = if req.parent_path == "/" || req.parent_path.is_empty() {
+            format!("/{}", safe_name)
+        } else {
+            format!("{}/{}", req.parent_path.trim_end_matches('/'), safe_name)
+        };
+
+        match fs.commit_uploaded_file(&vfs_path, &staging_path, file_size, &file_hash) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err((StatusCode::BAD_REQUEST, e));
+            }
+        }
+    };
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut jobs = state.upload_jobs.lock().unwrap();
+        jobs.insert(
+            job_id.clone(),
+            crate::UploadJobStatus {
+                stage: "uploading_to_telegram".to_string(),
+                error: None,
+            },
+        );
+    }
+
+    let node_id_str = node.id.to_string();
+    let job_state = Arc::clone(&state);
+    let bg_session = Arc::clone(&session);
+    let bg_job_id = job_id.clone();
+    tokio::spawn(async move {
+        let res: Result<(), String> = async {
+            let remote_id = bg_session.sync_engine.process_upload(&node).await?;
+            {
+                let fs = bg_session.fs.lock().unwrap();
+                fs.db()
+                    .mark_file_as_synced(&node.id, &remote_id, node.size, &node.hash)
+                    .map_err(|e| e.to_string())?;
+            }
+            bg_session
+                .sync_engine
+                .prune_cache(&bg_session.fs, Some(&node.id.to_string()));
+            crate::session::spawn_background_sync(Arc::clone(&bg_session));
+            Ok(())
+        }
+        .await;
+
+        let mut jobs = job_state.upload_jobs.lock().unwrap();
+        if let Some(entry) = jobs.get_mut(&bg_job_id) {
+            match res {
+                Ok(()) => entry.stage = "done".to_string(),
+                Err(e) => {
+                    entry.stage = "error".to_string();
+                    entry.error = Some(e);
+                }
+            }
+        }
+    });
+
+    Ok(Json(serde_json::json!({
+        "jobId": job_id,
+        "nodeId": node_id_str
+    })))
+}
+
+async fn api_upload_status(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<UploadStatusQuery>,
+) -> Result<Json<crate::UploadJobStatus>, (StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let _session = state.sessions.get_session(&token).await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let status = state
+        .upload_jobs
+        .lock()
+        .unwrap()
+        .get(&query.job_id)
+        .cloned()
+        .ok_or((StatusCode::NOT_FOUND, "Upload job not found".to_string()))?;
+
+    Ok(Json(status))
+}
+
+async fn api_upload_abort(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<UploadAbortQuery>,
+) -> Result<(), (StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let _session = state.sessions.get_session(&token).await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    if let Ok(path) = crate::config::get_upload_staging_path(&query.upload_id) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
     Ok(())
 }
 

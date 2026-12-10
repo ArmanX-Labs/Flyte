@@ -9,6 +9,7 @@ services:
       - PORT=3000
       - DATA_DIR=/app/data
       - FRONTEND_DIST=/app/frontend/dist
+      - CACHE_MAX_GB=${CACHE_MAX_GB:-18}
       - TELEGRAM_API_ID=${TELEGRAM_API_ID:-}
       - TELEGRAM_API_HASH=${TELEGRAM_API_HASH:-}
     volumes:
