@@ -46,6 +46,7 @@ import {
 } from './api';
 import Login from './Login';
 import PdfPreview from './PdfPreview';
+import FileThumbnail from './FileThumbnail';
 import './App.css';
 
 const EASE_OUT_EXPO = [0.16, 1, 0.3, 1];
@@ -894,9 +895,11 @@ export default function App() {
                   className="file-card"
                   onClick={() => handleFileClick(file)}
                 >
-                  <div className={`file-icon ${file.node_type === 'Directory' ? 'is-folder' : ''}`}>
-                    {getIcon(file, false)}
-                  </div>
+                  <FileThumbnail
+                    file={file}
+                    variant="card"
+                    fallbackIcon={getIcon(file, false)}
+                  />
                   <div className="file-info">
                     <div className="file-name" title={file.name}>{file.name}</div>
                     <div className="file-meta">
@@ -940,9 +943,11 @@ export default function App() {
                   onClick={() => handleFileClick(file)}
                 >
                   <div className="list-name-cell">
-                    <div className={`list-icon ${file.node_type === 'Directory' ? 'is-folder' : ''}`}>
-                      {getIcon(file, true)}
-                    </div>
+                    <FileThumbnail
+                      file={file}
+                      variant="row"
+                      fallbackIcon={getIcon(file, true)}
+                    />
                     <span className="file-name" title={file.name}>{file.name}</span>
                   </div>
                   <span className="list-meta-cell">

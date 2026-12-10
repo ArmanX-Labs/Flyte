@@ -99,6 +99,71 @@ impl SyncEngine {
         Ok(cache_path)
     }
 
+    /// Returns a cached 360px JPEG thumbnail path, generating one lazily for raster images.
+    pub async fn ensure_thumbnail(
+        &self,
+        fs_mutex: &Mutex<FileSystem>,
+        id: &str,
+        fallback_name: &str,
+    ) -> Result<PathBuf, String> {
+        let thumb_path = crate::config::get_thumbnail_path(id)?;
+        if thumb_path.exists() {
+            return Ok(thumb_path);
+        }
+
+        let node_uuid = uuid::Uuid::parse_str(id).map_err(|e| e.to_string())?;
+        let (node_name, node_size) = {
+            let fs = fs_mutex.lock().unwrap();
+            let node = fs
+                .db()
+                .get_node(&node_uuid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Item not found".to_string())?;
+            (node.name, node.size)
+        };
+
+        let effective_name = if node_name.is_empty() { fallback_name } else { node_name.as_str() };
+        if !is_raster_thumbnail_supported(effective_name) {
+            return Err("Thumbnail not generated yet".to_string());
+        }
+
+        let cache_path = crate::config::get_cache_path(id);
+        const MAX_LAZY_IMAGE_BYTES: u64 = 35 * 1024 * 1024;
+        if !cache_path.exists() && node_size > MAX_LAZY_IMAGE_BYTES {
+            return Err("Image too large for automatic background thumbnail".to_string());
+        }
+
+        let source_path = self.ensure_cached(fs_mutex, id).await?;
+        let target_path = thumb_path.clone();
+
+        tokio::task::spawn_blocking(move || generate_jpeg_thumbnail(&source_path, &target_path))
+            .await
+            .map_err(|e| e.to_string())??;
+
+        Ok(thumb_path)
+    }
+
+    /// Saves client-rendered JPEG thumbnail bytes cleanly for PDFs, videos, or HEIC images.
+    pub async fn save_thumbnail_bytes(&self, id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+            return Err("Thumbnail payload must be between 1 byte and 1 MB".to_string());
+        }
+        let thumb_path = crate::config::get_thumbnail_path(id)?;
+        if let Some(parent) = thumb_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let tmp_path = thumb_path.with_extension(format!("tmp_{}", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::rename(&tmp_path, &thumb_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(thumb_path)
+    }
+
     /// Removes stale `upload_*` staging files (>24h old) and evicts oldest synced cache files
     /// until cache size fits under `get_cache_max_bytes()`. Unsynced files and `protected_id` are never evicted.
     pub fn prune_cache(&self, fs_mutex: &Mutex<FileSystem>, protected_id: Option<&str>) {
@@ -161,6 +226,32 @@ impl SyncEngine {
             node_count,
         })
     }
+}
+
+fn is_raster_thumbnail_supported(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png")
+}
+
+fn generate_jpeg_thumbnail(source_path: &Path, dest_path: &Path) -> Result<(), String> {
+    let img = image::open(source_path).map_err(|e| format!("Failed to decode image: {}", e))?;
+    let thumb = img.thumbnail(360, 360).to_rgb8();
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp_path = dest_path.with_extension(format!("tmp_{}", uuid::Uuid::new_v4()));
+    let write_res = image::DynamicImage::ImageRgb8(thumb)
+        .save_with_format(&tmp_path, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("Failed to encode thumbnail: {}", e));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    std::fs::rename(&tmp_path, dest_path).map_err(|e| e.to_string())
 }
 
 fn prune_cache_dir<F>(cache_dir: &Path, max_bytes: Option<u64>, protected_id: Option<&str>, is_synced: F)

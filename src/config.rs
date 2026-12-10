@@ -76,6 +76,13 @@ pub fn get_cache_path(node_id: &str) -> PathBuf {
     get_cache_dir().join(node_id)
 }
 
+/// Validates a UUID node ID and returns its cached JPEG thumbnail path (`thumb_<uuid>.jpg`).
+pub fn get_thumbnail_path(node_id: &str) -> Result<PathBuf, String> {
+    let parsed = uuid::Uuid::parse_str(node_id)
+        .map_err(|_| "Invalid node ID".to_string())?;
+    Ok(get_cache_dir().join(format!("thumb_{}.jpg", parsed)))
+}
+
 /// Validates a UUID upload ID and returns its staging path inside the cache directory.
 pub fn get_upload_staging_path(upload_id: &str) -> Result<PathBuf, String> {
     let parsed = uuid::Uuid::parse_str(upload_id)

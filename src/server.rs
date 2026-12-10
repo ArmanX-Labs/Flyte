@@ -102,6 +102,14 @@ pub struct FilePathQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ThumbnailQuery {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
 fn is_truthy_param(val: &Option<String>) -> bool {
     matches!(
         val.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
@@ -168,6 +176,7 @@ pub async fn start_server(app_state: Arc<AppState>) -> Result<(), String> {
         .route("/api/upload/abort", delete(api_upload_abort))
         .route("/api/download", get(api_download))
         .route("/api/file/{id}/{name}", get(api_download_by_path))
+        .route("/api/thumbnail/{id}", get(api_get_thumbnail).post(api_save_thumbnail))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/send_code", post(api_auth_send_code))
         .route("/api/auth/sign_in", post(api_auth_sign_in))
@@ -348,7 +357,7 @@ async fn api_sync(State(state): State<Arc<AppState>>, headers: axum::http::Heade
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
-async fn api_upload(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, mut multipart: Multipart) -> Result<(), (axum::http::StatusCode, String)> {
+async fn api_upload(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap, mut multipart: Multipart) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
@@ -445,7 +454,7 @@ async fn api_upload(State(state): State<Arc<AppState>>, headers: axum::http::Hea
     session.sync_engine.prune_cache(&session.fs, Some(&node.id.to_string()));
     crate::session::spawn_background_sync(session);
 
-    Ok(())
+    Ok(Json(serde_json::json!({ "nodeId": node.id.to_string() })))
 }
 
 async fn api_upload_init(
@@ -755,6 +764,66 @@ async fn serve_file_response(
     }
 
     Ok(res)
+}
+
+async fn api_get_thumbnail(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ThumbnailQuery>,
+    req: Request,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let token = extract_token(&headers)
+        .or_else(|e| query.token.filter(|t| !t.is_empty()).ok_or(e))?;
+    let session = state
+        .sessions
+        .get_session(&token)
+        .await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    let thumb_path = session
+        .sync_engine
+        .ensure_thumbnail(&session.fs, &id, &query.name)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+
+    let mut res = ServeFile::new(&thumb_path)
+        .try_call(req)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if res.status().is_success() {
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=604800"),
+        );
+    }
+
+    Ok(res)
+}
+
+async fn api_save_thumbnail(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Result<(), (StatusCode, String)> {
+    let token = extract_token(&headers)?;
+    let session = state
+        .sessions
+        .get_session(&token)
+        .await
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid session".to_string()))?;
+
+    session
+        .sync_engine
+        .save_thumbnail_bytes(&id, &body)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(())
 }
 
 fn extract_token(headers: &axum::http::HeaderMap) -> Result<String, (axum::http::StatusCode, String)> {

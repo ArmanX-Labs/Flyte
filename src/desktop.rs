@@ -186,7 +186,7 @@ async fn materialize_preview_file(
 }
 
 #[tauri::command]
-async fn upload_physical_file(token: String, source_path: String, file_name: String, parent_path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn upload_physical_file(token: String, source_path: String, file_name: String, parent_path: String, state: State<'_, Arc<AppState>>) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -263,6 +263,33 @@ async fn upload_physical_file(token: String, source_path: String, file_name: Str
     session.sync_engine.prune_cache(&session.fs, Some(&node.id.to_string()));
     session::spawn_background_sync(session);
 
+    Ok(node.id.to_string())
+}
+
+#[tauri::command]
+async fn prepare_thumbnail(
+    token: String,
+    id: String,
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let session = state.sessions.get_session(&token).await.ok_or("Not logged in")?;
+    let thumb_path = session
+        .sync_engine
+        .ensure_thumbnail(&session.fs, &id, &name)
+        .await?;
+    Ok(thumb_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn save_thumbnail(
+    token: String,
+    id: String,
+    bytes: Vec<u8>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let session = state.sessions.get_session(&token).await.ok_or("Not logged in")?;
+    session.sync_engine.save_thumbnail_bytes(&id, &bytes).await?;
     Ok(())
 }
 
@@ -370,6 +397,8 @@ pub fn run_tauri(state: Arc<AppState>) {
             delete_permanently,
             empty_trash,
             upload_physical_file,
+            prepare_thumbnail,
+            save_thumbnail,
             prepare_file_preview,
             read_text_preview,
             save_file_copy,

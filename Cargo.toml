@@ -10,6 +10,7 @@ dotenvy = "0.15.7"
 grammers-client = "0.10.0"
 grammers-mtsender = "0.10.0"
 grammers-session = "0.10.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.13.5", features = ["multipart", "json"] }
 rusqlite = { version = "0.33.0", package = "libsql-rusqlite" }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,6 +28,3 @@ tauri-build = { version = "1.5", features = [], optional = true }
 default = ["desktop", "custom-protocol"]
 desktop = ["dep:tauri", "dep:tauri-build"]
 custom-protocol = ["tauri?/custom-protocol"]
-
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

@@ -261,9 +261,15 @@ impl FileSystem {
         self.db.delete_nodes(&node_ids).map_err(|e| e.to_string())?;
 
         for nid in &node_ids {
-            let cache_path = crate::config::get_cache_path(&nid.to_string());
+            let nid_str = nid.to_string();
+            let cache_path = crate::config::get_cache_path(&nid_str);
             if cache_path.exists() {
                 let _ = std::fs::remove_file(cache_path);
+            }
+            if let Ok(thumb_path) = crate::config::get_thumbnail_path(&nid_str) {
+                if thumb_path.exists() {
+                    let _ = std::fs::remove_file(thumb_path);
+                }
             }
         }
 

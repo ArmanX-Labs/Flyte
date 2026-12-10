@@ -1,3 +1,5 @@
+import { generateThumbnailBytesFromSource, isThumbnailCandidate } from './thumbnail';
+
 export const DEFAULT_CLOUD_SERVER_URL = 'https://space.armanx.online';
 
 export const isTauri = () => {
@@ -396,17 +398,70 @@ async function uploadChunkWithRetry(baseUrl, token, uploadId, offset, blobSlice)
   }
 }
 
+export function getThumbnailEndpointUrl(id, name) {
+  const token = getToken();
+  return `${getServerUrl()}/api/thumbnail/${encodeURIComponent(id)}?name=${encodeURIComponent(name || '')}&token=${encodeURIComponent(token)}`;
+}
+
+export async function prepareDesktopThumbnail(id, name) {
+  const token = getToken();
+  const { invoke, convertFileSrc } = window.__TAURI__.tauri;
+  const thumbPath = await invoke('prepare_thumbnail', { token, id, name });
+  return convertFileSrc(thumbPath);
+}
+
+export async function saveThumbnailBytes(id, bytes) {
+  const token = getToken();
+  if (isTauri()) {
+    const { invoke } = window.__TAURI__.tauri;
+    return await invoke('save_thumbnail', { token, id, bytes: Array.from(bytes) });
+  }
+  const res = await fetch(`${getServerUrl()}/api/thumbnail/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'image/jpeg',
+    },
+    body: bytes,
+  });
+  await parseApiResponse(res);
+}
+
 export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPath, onProgress) {
+  let thumbSourcePromise = null;
+  if (isThumbnailCandidate(fileName)) {
+    if (fileObj) {
+      thumbSourcePromise = generateThumbnailBytesFromSource(fileObj, fileName);
+    } else if (isTauri() && sourcePath) {
+      const { convertFileSrc } = window.__TAURI__.tauri;
+      thumbSourcePromise = generateThumbnailBytesFromSource(convertFileSrc(sourcePath), fileName);
+    }
+  }
+
+  const attachThumbIfReady = async (nodeId) => {
+    if (!nodeId || !thumbSourcePromise) return;
+    try {
+      const bytes = await thumbSourcePromise;
+      if (bytes && bytes.length > 0) {
+        await saveThumbnailBytes(nodeId, bytes);
+      }
+    } catch {
+      // Thumbnail attachment is best-effort and must not fail the upload
+    }
+  };
+
   if (isTauri()) {
     const token = getToken();
     const { invoke } = window.__TAURI__.tauri;
     onProgress?.({ stage: 'syncing', percent: 100 });
-    return await invoke('upload_physical_file', {
+    const nodeId = await invoke('upload_physical_file', {
       token,
       sourcePath,
       fileName,
       parentPath,
     });
+    await attachThumbIfReady(nodeId);
+    return nodeId;
   }
 
   if (fileObj && fileObj.size > CHUNKED_UPLOAD_THRESHOLD) {
@@ -453,6 +508,7 @@ export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPa
       });
       const completeData = await parseApiResponse(completeRes);
       completed = true;
+      await attachThumbIfReady(completeData?.nodeId);
 
       if (completeData?.jobId) {
         while (true) {
@@ -486,10 +542,12 @@ export async function uploadPhysicalFile(sourcePath, fileObj, fileName, parentPa
   const formData = new FormData();
   formData.append('parentPath', parentPath);
   formData.append('file', fileObj, fileName);
-  return await invokeOrFetch(
+  const uploadRes = await invokeOrFetch(
     'upload_physical_file',
     {},
     '/api/upload',
     { method: 'POST', body: formData }
   );
+  await attachThumbIfReady(uploadRes?.nodeId);
+  return uploadRes;
 }
