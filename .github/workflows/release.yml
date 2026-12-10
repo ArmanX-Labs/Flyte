@@ -1,4 +1,4 @@
-name: Release Desktop App
+name: Release Desktop, Android & iOS
 
 on:
   push:
@@ -47,8 +47,136 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: 'Flyte v__VERSION__'
-          releaseBody: 'Downloadable installers for Windows, macOS, and Linux.'
+          releaseName: 'Space v__VERSION__'
+          releaseBody: 'Downloadable installers for Desktop (macOS, Windows, Linux), Android (Space.apk), and unsigned iOS (Space.ipa for AltStore/Sideloadly).'
           releaseDraft: false
           prerelease: false
 
+  release-android:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Read release version
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./tauri.conf.json').package.version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build frontend & sync Android
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Build Android APK
+        run: |
+          cd frontend/android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Package Space.apk
+        run: |
+          mkdir -p dist-apk
+          cp frontend/android/app/build/outputs/apk/debug/app-debug.apk dist-apk/Space.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Space-Android-APK
+          path: dist-apk/Space.apk
+
+      - name: Attach APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: 'Space v${{ steps.meta.outputs.version }}'
+          files: dist-apk/Space.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-ios:
+    needs: release
+    runs-on: macos-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Read release version
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./tauri.conf.json').package.version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build frontend & sync iOS
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          npx cap sync ios
+
+      - name: Build unsigned iOS app bundle
+        run: |
+          xcodebuild \
+            -project frontend/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath frontend/ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            build
+
+      - name: Package Space.ipa
+        run: |
+          mkdir -p dist-ipa/Payload
+          cp -R frontend/ios/build/Build/Products/Release-iphoneos/App.app dist-ipa/Payload/App.app
+          cd dist-ipa
+          zip -qry Space.ipa Payload
+          rm -rf Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Space-iOS-IPA
+          path: dist-ipa/Space.ipa
+
+      - name: Attach IPA to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: 'Space v${{ steps.meta.outputs.version }}'
+          files: dist-ipa/Space.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

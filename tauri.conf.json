@@ -7,8 +7,8 @@
     "withGlobalTauri": true
   },
   "package": {
-    "productName": "Flyte",
-    "version": "0.1.0"
+    "productName": "Space",
+    "version": "0.2.0"
   },
   "tauri": {
     "allowlist": {
@@ -21,7 +21,7 @@
     "bundle": {
       "active": true,
       "targets": "all",
-      "identifier": "com.flyte.app",
+      "identifier": "com.space.app",
       "icon": [
         "icons/32x32.png",
         "icons/128x128.png",
@@ -35,7 +35,7 @@
     },
     "windows": [
       {
-        "title": "Flyte",
+        "title": "Space",
         "width": 1000,
         "height": 700,
         "resizable": true

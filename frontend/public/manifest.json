@@ -1,6 +1,6 @@
 {
-  "name": "Flyte - Cloud Storage",
-  "short_name": "Flyte",
+  "name": "Space - Cloud Storage",
+  "short_name": "Space",
   "description": "Unlimited personal cloud storage powered by Telegram",
   "start_url": "/",
   "display": "standalone",

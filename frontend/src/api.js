@@ -19,7 +19,7 @@ export const isCapacitor = () => {
 };
 
 export const getServerUrl = () => {
-  const custom = localStorage.getItem('flyte_server_url');
+  const custom = localStorage.getItem('space_server_url') || localStorage.getItem('flyte_server_url');
   if (custom) return custom;
 
   if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_BACKEND_URL) {
@@ -41,8 +41,10 @@ export const setServerUrl = (url) => {
       url = (isLocal ? 'http://' : 'https://') + url;
     }
     url = url.replace(/\/+$/, '');
+    localStorage.setItem('space_server_url', url);
     localStorage.setItem('flyte_server_url', url);
   } else {
+    localStorage.removeItem('space_server_url');
     localStorage.removeItem('flyte_server_url');
   }
 };
@@ -55,8 +57,8 @@ export async function parseApiResponse(res) {
   } catch {
     if (text.trim().startsWith('<') || text.includes('<!DOCTYPE') || text.includes('<!doctype')) {
       const hint = isCapacitor()
-        ? 'Could not connect to Flyte backend. Please configure your Server URL below (e.g. http://192.168.1.x:3000 or your hosted server URL).'
-        : 'Could not connect to Flyte backend. Please make sure the Flyte server is running.';
+        ? 'Could not connect to Space backend. Please configure your Server URL below (e.g. http://192.168.1.x:3000 or your hosted server URL).'
+        : 'Could not connect to Space backend. Please make sure the Space server is running.';
       throw new Error(hint);
     }
     throw new Error(text || `Invalid server response (${res.status})`);
@@ -72,7 +74,11 @@ export async function parseApiResponse(res) {
   return data;
 }
 
-const getToken = () => localStorage.getItem('flyte_token') || localStorage.getItem('mycloud_token') || '';
+const getToken = () =>
+  localStorage.getItem('space_token') ||
+  localStorage.getItem('flyte_token') ||
+  localStorage.getItem('mycloud_token') ||
+  '';
 
 async function invokeOrFetch(tauriCmd, tauriArgs, httpPath, options = {}) {
   const token = getToken();
@@ -165,6 +171,7 @@ export async function logout() {
   } catch {
     // Always clear local session even if server is unreachable
   } finally {
+    localStorage.removeItem('space_token');
     localStorage.removeItem('flyte_token');
     localStorage.removeItem('mycloud_token');
   }

@@ -1,4 +1,4 @@
-package com.flyte.app;
+package com.space.app;
 
 import com.getcapacitor.BridgeActivity;
 

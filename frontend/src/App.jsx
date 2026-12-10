@@ -52,7 +52,9 @@ const EASE_OUT_EXPO = [0.16, 1, 0.3, 1];
 export default function App() {
   const [isAuthorized, setIsAuthorized] = useState(null);
   const [activeView, setActiveView] = useState('files'); // 'files' | 'trash'
-  const [viewMode, setViewMode] = useState(() => localStorage.getItem('flyte_view_mode') || 'grid');
+  const [viewMode, setViewMode] = useState(
+    () => localStorage.getItem('space_view_mode') || localStorage.getItem('flyte_view_mode') || 'grid'
+  );
   const [currentPath, setCurrentPath] = useState('/');
   const [files, setFiles] = useState([]);
   const [loadingList, setLoadingList] = useState(false);
@@ -104,6 +106,7 @@ export default function App() {
       msg.includes('Invalid session') ||
       msg.includes('Missing token')
     ) {
+      localStorage.removeItem('space_token');
       localStorage.removeItem('flyte_token');
       localStorage.removeItem('mycloud_token');
       setIsAuthorized(false);
@@ -145,7 +148,11 @@ export default function App() {
   }, [currentPath, handleSessionError, refreshView, showToast]);
 
   useEffect(() => {
-    const token = localStorage.getItem('flyte_token') || localStorage.getItem('mycloud_token') || '';
+    const token =
+      localStorage.getItem('space_token') ||
+      localStorage.getItem('flyte_token') ||
+      localStorage.getItem('mycloud_token') ||
+      '';
     checkAuthStatus(token)
       .then((authorized) => setIsAuthorized(authorized))
       .catch((err) => {
@@ -251,7 +258,7 @@ export default function App() {
 
   const changeViewMode = (mode) => {
     setViewMode(mode);
-    localStorage.setItem('flyte_view_mode', mode);
+    localStorage.setItem('space_view_mode', mode);
   };
 
   const breadcrumbs = useMemo(() => {
@@ -603,7 +610,7 @@ export default function App() {
   if (isAuthorized === null) {
     return (
       <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-        Connecting to Flyte...
+        Connecting to Space...
       </div>
     );
   }
@@ -617,10 +624,10 @@ export default function App() {
       <div className="sidebar">
         <div className="logo">
           <div className="logo-badge">
-            <img src="/logo-256.png" alt="Flyte" />
+            <img src="/logo-256.png" alt="Space" />
           </div>
           <div className="logo-text">
-            <span className="logo-title">Flyte</span>
+            <span className="logo-title">Space</span>
             <span className="logo-sub">Personal Cloud</span>
           </div>
         </div>

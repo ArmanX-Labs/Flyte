@@ -7,3 +7,6 @@
 .DS_Store
 dist-apk/
 *.apk
+dist-ipa/
+*.ipa
+frontend/ios/build/

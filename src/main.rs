@@ -68,7 +68,7 @@ fn main() {
         return;
     }
 
-    println!("Starting Flyte headless server...");
+    println!("Starting Space headless server...");
     rt.block_on(async move {
         if let Err(e) = server::start_server(state).await {
             eprintln!("Server error: {}", e);

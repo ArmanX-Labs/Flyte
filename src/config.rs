@@ -11,7 +11,12 @@ pub fn get_data_dir() -> PathBuf {
     } else {
         #[cfg(feature = "desktop")]
         if let Some(base_data) = tauri::api::path::data_dir() {
-            return base_data.join("com.flyte.app");
+            let space_dir = base_data.join("com.space.app");
+            let legacy_dir = base_data.join("com.flyte.app");
+            if !space_dir.exists() && legacy_dir.exists() {
+                return legacy_dir;
+            }
+            return space_dir;
         }
         PathBuf::from("data")
     }

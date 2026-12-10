@@ -37,7 +37,7 @@ const Login = ({ onLoginSuccess }) => {
 
   const validateServer = () => {
     if (isMobile && !getServerUrl()) {
-      setError('Please configure and save your Flyte Server URL below before signing in.');
+      setError('Please configure and save your Space Server URL below before signing in.');
       setShowServerConfig(true);
       return false;
     }
@@ -53,6 +53,7 @@ const Login = ({ onLoginSuccess }) => {
     try {
       const data = await sendAuthCode(phone);
       if (data && data.token) {
+        localStorage.setItem('space_token', data.token);
         localStorage.setItem('flyte_token', data.token);
         localStorage.setItem('mycloud_token', data.token);
         onLoginSuccess();
@@ -74,6 +75,7 @@ const Login = ({ onLoginSuccess }) => {
       if (tokenOrNull === null) {
         setStep(3);
       } else {
+        localStorage.setItem('space_token', tokenOrNull);
         localStorage.setItem('flyte_token', tokenOrNull);
         localStorage.setItem('mycloud_token', tokenOrNull);
         onLoginSuccess();
@@ -90,6 +92,7 @@ const Login = ({ onLoginSuccess }) => {
     setLoading(true);
     try {
       const token = await checkPassword(phone, password);
+      localStorage.setItem('space_token', token);
       localStorage.setItem('flyte_token', token);
       localStorage.setItem('mycloud_token', token);
       onLoginSuccess();
@@ -108,9 +111,9 @@ const Login = ({ onLoginSuccess }) => {
         transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
       >
         <div className="login-brand-icon">
-          <img src="/logo-256.png" alt="Flyte" />
+          <img src="/logo-256.png" alt="Space" />
         </div>
-        <h2>Flyte</h2>
+        <h2>Space</h2>
         <p>Sign in with Telegram to access your personal cloud.</p>
         
         <AnimatePresence mode="wait">
@@ -230,7 +233,7 @@ const Login = ({ onLoginSuccess }) => {
               >
                 <div className="server-config-hint">
                   {isMobile
-                    ? 'Enter your Flyte server URL (e.g. https://your-server.com):'
+                    ? 'Enter your Space server URL (e.g. https://your-server.com):'
                     : isTauri()
                       ? 'Desktop runs locally and syncs automatically via Telegram.'
                       : 'Server URL (defaults to current host):'}
@@ -238,7 +241,7 @@ const Login = ({ onLoginSuccess }) => {
                 <div className="server-config-row">
                   <input
                     type="text"
-                    placeholder={isTauri() ? 'http://127.0.0.1:3000' : 'https://your-flyte-server.com'}
+                    placeholder={isTauri() ? 'http://127.0.0.1:3000' : 'https://your-space-server.com'}
                     value={customServer}
                     onChange={e => setCustomServer(e.target.value)}
                   />
