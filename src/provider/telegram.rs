@@ -174,10 +174,19 @@ impl TelegramProvider {
             return Err("Invalid empty remote ID".to_string());
         }
 
-        let me = &tl::types::InputPeerSelf {};
+        let me_user = client
+            .get_me()
+            .await
+            .map_err(|e| format!("Failed to resolve Telegram user: {}", e))?;
+        let me_ref = me_user
+            .to_ref()
+            .await
+            .map_err(|e| format!("Failed to resolve Saved Messages peer: {}", e))?
+            .ok_or_else(|| "Missing Saved Messages peer reference".to_string())?;
+
         if part_ids.len() == 1 {
             let msg_id: i32 = part_ids[0].parse().map_err(|_| "Invalid remote ID format")?;
-            let mut messages = client.get_messages_by_id(me, &[msg_id]).await.map_err(|e| e.to_string())?;
+            let mut messages = client.get_messages_by_id(me_ref, &[msg_id]).await.map_err(|e| e.to_string())?;
             let msg = messages.pop().flatten().ok_or_else(|| "Message not found in Saved Messages".to_string())?;
             let media = msg.media().ok_or_else(|| "Message has no media attached".to_string())?;
 
@@ -210,7 +219,7 @@ impl TelegramProvider {
             let mut writer = tokio::io::BufWriter::new(file);
 
             for msg_id in parsed_msg_ids {
-                let mut messages = client.get_messages_by_id(me, &[msg_id]).await.map_err(|e| e.to_string())?;
+                let mut messages = client.get_messages_by_id(me_ref, &[msg_id]).await.map_err(|e| e.to_string())?;
                 let msg = messages.pop().flatten().ok_or_else(|| format!("Part message {} not found in Saved Messages", msg_id))?;
                 let media = msg.media().ok_or_else(|| format!("Part message {} has no media attached", msg_id))?;
 
